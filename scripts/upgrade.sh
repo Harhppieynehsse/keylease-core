@@ -38,6 +38,9 @@
 # Options
 #   --execute              Execute the pending proposal instead of proposing a new one.
 #   --cancel               Cancel the pending proposal instead of proposing a new one.
+#   --dry-run              Validate inputs and print the planned build, upload,
+#                          propose, execute or cancel and migration commands
+#                          without touching the network.
 #   --network <name>       stellar CLI network name.  Default: testnet  Env: NETWORK
 #   --allow-same-version   Propose even if the live contract already reports the
 #                          workspace version (re-installing the same release).
@@ -55,13 +58,20 @@ NETWORK="${NETWORK:-testnet}"
 MODE="propose"
 ALLOW_SAME_VERSION=0
 ASSUME_YES=0
+DRY_RUN=0
 
-usage() { sed -n '2,48p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
-step()  { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
-info()  { printf '    %s\n' "$*"; }
-die()   { printf '\n\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
 
-need_value() { if [ $# -lt 2 ] || [ -z "${2:-}" ]; then die "$1 requires a value"; fi; }
+# Sourced at runtime; standalone shellcheck without -x does not follow external files.
+# shellcheck source=scripts/lib/common.sh disable=SC1091
+. "$REPO_ROOT/scripts/lib/common.sh"
+
+usage() { kl_usage_from_header "${BASH_SOURCE[0]}"; }
+step()  { kl_step "$@"; }
+info()  { kl_info "$@"; }
+die()   { kl_die "$@"; }
+need_value() { kl_need_value "$@"; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -73,13 +83,17 @@ while [ $# -gt 0 ]; do
     --network=*) NETWORK="${1#*=}" ;;
     --execute) MODE="execute" ;;
     --cancel) MODE="cancel" ;;
+    --dry-run) DRY_RUN=1 ;;
     --allow-same-version) ALLOW_SAME_VERSION=1 ;;
     --yes|-y) ASSUME_YES=1 ;;
     -h|--help) usage; exit 0 ;;
-    *) printf 'error: unknown argument: %s\n\n' "$1" >&2; usage >&2; exit 2 ;;
+    *) kl_unknown_arg "$1" usage ;;
   esac
   shift
 done
+
+kl_init_dry_run
+plan() { kl_plan "$@"; }
 
 # ---------------------------------------------------------------------------
 # Validate inputs before touching the network
@@ -90,12 +104,12 @@ done
 printf '%s' "$CONTRACT_ID" | grep -Eq '^C[A-Z2-7]{55}$' \
   || die "--contract-id must be a 56-character contract id starting with C, got: $CONTRACT_ID"
 
-if [ "$ASSUME_YES" != "1" ] && [ ! -t 0 ]; then
+if [ "$ASSUME_YES" != "1" ] && [ ! -t 0 ] && [ "$DRY_RUN" != "1" ]; then
   die "stdin is not a terminal, so the action cannot be confirmed interactively; pass --yes"
 fi
 
 if [ "$MODE" = "propose" ]; then
-  command -v cargo   >/dev/null 2>&1 || die "cargo not found. Install Rust: https://rustup.rs"
+  command -v cargo >/dev/null 2>&1 || die "cargo not found. Install Rust: https://rustup.rs"
 fi
 command -v stellar >/dev/null 2>&1 || die "stellar CLI not found. See https://developers.stellar.org/docs/tools/cli/stellar-cli"
 
@@ -133,8 +147,8 @@ sha256_of() {
   fi
 }
 
-# Extract a numeric field from the CLI's rendered struct output, whether it is
-# JSON-like (`"execute_after": "123"`) or tuple-like (`execute_after: 123`).
+# Extract a numeric field from the CLI's rendered struct output, whether
+# it is JSON-like (`"execute_after": "123"`) or tuple-like (`execute_after: 123`).
 field_u64() {
   printf '%s\n' "$2" | tr ',' '\n' \
     | grep -Eo "$1[^0-9]*[0-9]+" | grep -Eo '[0-9]+$' | head -n1 || true
@@ -151,6 +165,95 @@ read_pending_upgrade() {
   fi
   printf '%s\n' "$pending"
 }
+
+# ---------------------------------------------------------------------------
+# Dry run: validate inputs, then print the planned commands and stop
+# ---------------------------------------------------------------------------
+
+if [ "$DRY_RUN" = "1" ]; then
+  info "dry run: no network or state-changing calls will be made"
+  info "network           : $NETWORK"
+  info "mode              : $MODE"
+  info "contract id       : $CONTRACT_ID"
+  info "admin identity    : $ADMIN_IDENTITY"
+  info "admin address     : $ADMIN_ADDRESS"
+  info "workspace version : $WORKSPACE_VERSION"
+
+  case "$MODE" in
+    propose)
+      step "Building Soroban Wasm (wasm32v1-none, release)"
+      plan cargo build --target wasm32v1-none --release --package keylease-registry
+      step "Uploading registry Wasm"
+      plan stellar contract upload \
+        --wasm "$REGISTRY_WASM" \
+        --source-account "$ADMIN_IDENTITY" \
+        --network "$NETWORK"
+      step "Proposing upgrade on $CONTRACT_ID (admin = $ADMIN_ADDRESS)"
+      plan stellar contract invoke \
+        --id "$CONTRACT_ID" \
+        --source-account "$ADMIN_IDENTITY" \
+        --network "$NETWORK" \
+        --send=yes \
+        -- propose_upgrade --admin "$ADMIN_ADDRESS" --new_wasm_hash "<wasm-hash>"
+      step "Reading the pending upgrade"
+      plan stellar contract invoke \
+        --id "$CONTRACT_ID" \
+        --source-account "$ADMIN_IDENTITY" \
+        --network "$NETWORK" \
+        -- get_pending_upgrade
+      ;;
+    execute)
+      step "Reading the pending upgrade"
+      plan stellar contract invoke \
+        --id "$CONTRACT_ID" \
+        --source-account "$ADMIN_IDENTITY" \
+        --network "$NETWORK" \
+        -- get_pending_upgrade
+      step "Executing pending upgrade on $CONTRACT_ID (admin = $ADMIN_ADDRESS)"
+      plan stellar contract invoke \
+        --id "$CONTRACT_ID" \
+        --source-account "$ADMIN_IDENTITY" \
+        --network "$NETWORK" \
+        --send=yes \
+        -- execute_upgrade --admin "$ADMIN_ADDRESS"
+      step "Migrating storage schema"
+      plan stellar contract invoke \
+        --id "$CONTRACT_ID" \
+        --source-account "$ADMIN_IDENTITY" \
+        --network "$NETWORK" \
+        --send=yes \
+        -- migrate --admin "$ADMIN_ADDRESS"
+      step "Verifying on-chain version"
+      plan stellar contract invoke \
+        --id "$CONTRACT_ID" \
+        --source-account "$ADMIN_IDENTITY" \
+        --network "$NETWORK" \
+        -- version
+      plan stellar contract invoke \
+        --id "$CONTRACT_ID" \
+        --source-account "$ADMIN_IDENTITY" \
+        --network "$NETWORK" \
+        -- schema_version
+      ;;
+    cancel)
+      step "Reading the pending upgrade"
+      plan stellar contract invoke \
+        --id "$CONTRACT_ID" \
+        --source-account "$ADMIN_IDENTITY" \
+        --network "$NETWORK" \
+        -- get_pending_upgrade
+      step "Cancelling pending upgrade on $CONTRACT_ID"
+      plan stellar contract invoke \
+        --id "$CONTRACT_ID" \
+        --source-account "$ADMIN_IDENTITY" \
+        --network "$NETWORK" \
+        --send=yes \
+        -- cancel_upgrade --admin "$ADMIN_ADDRESS"
+      ;;
+  esac
+
+  exit 0
+fi
 
 info "network           : $NETWORK"
 info "mode              : $MODE"
