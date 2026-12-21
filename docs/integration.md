@@ -335,6 +335,66 @@ The read views require no authorization, so simulation is enough — a provider
 never needs a Stellar secret key to verify a lease. That is deliberate:
 compromising an enforcement tier does not compromise escrowed funds.
 
+### Verifying a lease in TypeScript
+
+[`examples/consumer/verify-lease.ts`](../examples/consumer/verify-lease.ts) is a
+runnable Testnet example. It takes the address your SEP-10 flow proved, reads the
+lease and service over Soroban RPC, checks `settled`, `expires_at`, ownership,
+`service_id` binding, service status and remaining quota, and fails closed when
+the RPC is unreachable. The core check is:
+
+```ts
+// `server` and `readLease` come from the snippet above.
+// sep10Address is the address proven by SEP-10, never a client-typed field.
+export async function verifyLease(
+  leaseId: bigint,
+  expectedServiceId: bigint,
+  sep10Address: string,
+) {
+  if (!/^[GC][A-Z2-7]{55}$/.test(sep10Address)) {
+    return { allowed: false as const, status: 403, reason: 'no SEP-10 address' };
+  }
+  try {
+    const lease = await readLease(leaseId);
+    // Ledger time, not the host clock.
+    const latest = await server.getLatestLedger();
+    const ledgerTime = BigInt(latest.closeTime);
+
+    if (lease.settled) {
+      return { allowed: false as const, status: 403, reason: 'settled' };
+    }
+    if (ledgerTime >= lease.expires_at) {
+      return { allowed: false as const, status: 403, reason: 'expired' };
+    }
+    if (lease.consumer !== sep10Address) {
+      return { allowed: false as const, status: 403, reason: 'not owner' };
+    }
+    if (lease.service_id !== expectedServiceId) {
+      return { allowed: false as const, status: 403, reason: 'wrong service' };
+    }
+    return { allowed: true as const, lease };
+  } catch {
+    // An unreachable RPC or missing lease is a deny, never an allow.
+    return { allowed: false as const, status: 503, reason: 'rpc unavailable' };
+  }
+}
+```
+
+Run the full example against Testnet:
+
+```bash
+npm install @stellar/stellar-sdk tsx
+KEYLEASE_CONTRACT_ID=<C...> \
+KEYLEASE_SERVICE_ID=<service id this endpoint sells> \
+KEYLEASE_LEASE_ID=<lease id> \
+SEP10_AUTHENTICATED_ADDRESS=<address proven by SEP-10> \
+npx tsx examples/consumer/verify-lease.ts
+```
+
+The full example also reads `get_service`. If your deployment supports usage
+delegates, accept the current `get_usage_delegate(lease_id)` address at the same
+ledger state as the owner; the delegate has access but never the refund path.
+
 ## Following the event stream
 
 For accounting, dashboards and settlement automation, subscribe to the contract's
@@ -513,14 +573,47 @@ Every id you can filter on is in the table above; event names, topics and payloa
 fields are part of the ABI and are listed in the
 [contract reference](contract-reference.md#events).
 
-### Event schema version
+### Event schema evolution and deprecation policy
 
 Every payload includes a `schema_version` key (`u32`), and the contract also
 publishes it as on-chain metadata under `eventSchemaVersion`. The number
-describes the **event schema**, not the release: `version` moves on every deploy,
-`schema_version` only when an event gains or loses a field. Fields are added and
-never removed, renamed or retyped, and topics never change, so an old decoder
-keeps working on new events.
+describes the **event schema**, not the release: `version()` moves on every
+deploy, while `schema_version` moves only when an existing event payload
+changes. The current contract constant is `EVENT_SCHEMA_VERSION = 2` in
+`contracts/registry/src/events.rs`, matching `eventSchemaVersion = "2"` in
+`contracts/registry/src/lib.rs`.
+
+#### When the schema version must change
+
+| Change | `EVENT_SCHEMA_VERSION` | Rule |
+| --- | --- | --- |
+| Add a field to an existing event payload | **Must bump** | Append the field to the `#[contractevent]` struct. Update `eventSchemaVersion` metadata, the contract reference, release notes and indexer constants in the same change. Example: v1 to v2 appended `reference_hash` to `lease_created`. |
+| Add a new event type | **Must not bump** | Existing payloads are unchanged. Emit the new event alongside the old one where needed. Example: `service_attestor_set`, `lease_delegated` and `protocol_fee_set` did not bump the version when they were added. |
+| Remove a payload field | **Forbidden in place** | Old decoders still read the field. Introduce a replacement event or deprecation path instead; never remove a field from an event that is still emitted. |
+| Rename or retype a payload field | **Forbidden in place** | A decoder reads the old symbol key and type. Add a new field with a new key and deprecate the old one. |
+| Change a topic name, position or count | **Forbidden** | Topics are the filter key indexers hard-code. `topics` are frozen for the life of the event name; add a new event if the filter shape must change. |
+| Rename an event | **Forbidden in place** | Keep the old event name for at least one minor release, emit the new event alongside it, mark the old one deprecated in docs, and announce the change in `CHANGELOG.md` and the release notes. Never reuse the old name or its topic positions for another meaning. |
+| Change internal logic, error codes, storage or release version | **Must not bump** | These do not change the event payload shape. |
+
+A version bump therefore means exactly one thing: an existing payload may
+contain keys you do not know. Fields are added, never removed, renamed or
+retyped, and topics never move, so an old decoder keeps working on new events.
+
+#### Support window and deprecation
+
+- `schema_version` is monotonic. It never goes down, and a release must not
+  emit an older version after a newer one has shipped.
+- Old schema versions stay supported for read indefinitely: events already on
+  the ledger keep their original version, and a decoder must accept every
+  version from `0` through its supported maximum. There is no end-of-support
+  date for reading recorded history.
+- A deprecated **event name** is marked deprecated in this page and the
+  contract reference, and stays published for at least one minor release after
+  its replacement ships. It may stop being emitted in a later release, with the
+  removal called out in `CHANGELOG.md` and the release notes.
+- New event names are additive. An indexer that sees an event name it does not
+  know should ignore it for projections but record it as unhandled, so a
+  deprecation cycle cannot silently drop escrow data.
 
 Branch on the payload key, not on the contract's `version`:
 
@@ -540,6 +633,38 @@ Prefer the payload key over the `eventSchemaVersion` metadata when decoding
 history: metadata describes the Wasm running *now*, while an event from an old
 ledger was emitted by the schema that was running *then*. Read the metadata once
 at startup to learn the current version, and index from there.
+
+#### Indexer branching example: `lease_created` v1 and v2
+
+Schema version 2 added `reference_hash` to `lease_created`. Version 0 and 1
+payloads omit `reference_hash`, and version 0 may also omit `rate_per_call`.
+Branch on the payload's `schema_version` so both versions land in the same
+projection:
+
+```ts
+const SUPPORTED_SCHEMA_VERSION = 2;
+
+function decodeLeaseCreated(payload: Record<string, unknown>) {
+  const version = Number(payload.schema_version ?? 0);
+  if (version > SUPPORTED_SCHEMA_VERSION) {
+    return { kind: 'quarantine' as const, version, payload };
+  }
+
+  const lease = {
+    lease_id: BigInt(payload.lease_id as string),
+    service_id: BigInt(payload.service_id as string),
+    consumer: payload.consumer as string,
+    allocated_calls: Number(payload.allocated_calls),
+    expires_at: BigInt(payload.expires_at as string),
+    locked_deposit: BigInt(payload.locked_deposit as string),
+    rate_per_call:
+      payload.rate_per_call == null ? null : BigInt(payload.rate_per_call as string),
+    // v2 adds this field; v0 and v1 omit it.
+    reference_hash: version >= 2 ? (payload.reference_hash as string) : null,
+  };
+  return { kind: 'lease_created' as const, version, lease };
+}
+```
 
 ### Resuming where you left off
 

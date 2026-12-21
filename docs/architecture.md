@@ -66,6 +66,10 @@ token boundary is a cross-contract call, so the money paths follow
 checks-effects-interactions and are tested against fee-on-transfer and
 re-entrant tokens.
 
+Each deployment uses one escrow token, and the capped protocol fee is charged
+only on provider earnings. The [ADR](design/286-single-escrow-token-and-fee-model.md)
+records the decision, the rejected alternatives and the limits.
+
 ### Consumers of the ledger
 
 There is no privileged off-chain service. Anyone can observe the protocol using
