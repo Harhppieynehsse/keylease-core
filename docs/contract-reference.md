@@ -108,6 +108,30 @@ With a 10% protocol fee configured, a proposal for 320 verified calls splits as
 See [protocol.md — Challenged settlement with a protocol fee](protocol.md#challenged-settlement-with-a-protocol-fee-worked-example)
 for the full tables and error codes.
 
+### Protocol fee rounding
+
+`calculate_protocol_fee` computes the fee on the gross earned amount
+(`rate_per_call × verified_calls`) in basis points and rounds **down** to a
+whole token unit:
+
+```text
+fee = floor(earned × fee_bps / 10_000)
+```
+
+- `fee_bps` is capped at `MAX_PROTOCOL_FEE_BPS` (1,000 bps = 10%); higher
+  values return `FeeTooHigh`.
+- Rounding favors the provider and the consumer: the fee only shrinks, and the
+  consumer refund is never reduced by the fee.
+- Small earned amounts can round to a zero fee.
+- Revoked leases and upheld challenges pay no fee.
+
+| Earned (base units) | fee_bps | Fee | Provider receives | Consumer refund |
+| --- | --- | --- | --- | --- |
+| 0 | 1_000 | 0 | 0 | locked_deposit |
+| 1 | 1_000 | 0 | 1 | locked_deposit − 1 |
+| 10_000 | 1 | 1 | 9_999 | locked_deposit − 10_000 |
+| 320_000_000 | 1_000 | 32_000_000 | 288_000_000 | 180_000_000 |
+
 ## Constants
 
 Eleven values decide how much money a lease may lock, how much a service may
