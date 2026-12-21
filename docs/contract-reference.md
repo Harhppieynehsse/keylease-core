@@ -452,6 +452,7 @@ Generated from `contracts/registry/abi_snapshot.json` via
 | `version` | `() -> String` | Version string embedded in the Wasm by `contractmeta!`. |
 | `schema_version` | `() -> Result<u32, Error>` | Storage schema the stored data conforms to. |
 | `code_schema_version` | `() -> u32` | Storage schema the running Wasm was built for (`SCHEMA_VERSION`). |
+| `get_protocol_constants` | `() -> ProtocolConstants` | Return every public timing, bound and fee constant compiled into the running Wasm. |
 | `service_count` | `() -> u64` | Total number of services registered. |
 | `lease_count` | `() -> u64` | Total number of leases ever created. |
 | `get_service` | `(service_id: u64) -> Result<Service, Error>` | Fetch a registered service. |
@@ -738,7 +739,7 @@ active flag, or transfer a lease deposit.
 | Lease requests and records | `set_usage_delegate`, `request_early_cancel`, `withdraw_early_cancel`, `reject_early_cancel`, `transfer_lease`, `settle_lease`, `settle_lease_attested`, `challenge_settlement`, `cancel_challenge` | None. Settlement calls only propose a split; no funds move until a release call. | None |
 | Settlement and refund releases | `approve_early_cancel`, `finalize_settlement`, `resolve_challenge`, `revoke_expired_lease`, `revoke_expired_leases` | Yes, only the amount dictated by the stored lease and settlement rules; no arbitrary recipient can be supplied. | None |
 | Storage maintenance | `bump_service`, `bump_lease` | None; the caller pays the storage rent for an eligible TTL extension. | None |
-| Read-only views | `get_usage_delegate`, `get_active_services`, `get_challenged_leases`, `get_admin`, `get_pending_admin`, `get_token`, `get_protocol_fee`, `get_pending_upgrade`, `version`, `schema_version`, `code_schema_version`, `service_count`, `lease_count`, `get_service`, `services_for_provider`, `get_lease`, `get_lease_bundle`, `quote_lease`, `preview_settlement`, `preview_early_cancel`, `lease_status`, `service_stats`, `remaining_calls`, `locked_balance`, `get_settlement`, `is_paused`, `get_services`, `get_leases` | None; the bundle never extends TTLs. Legacy settlement reads may refresh settlement and fee TTLs. | None |
+| Read-only views | `get_usage_delegate`, `get_active_services`, `get_challenged_leases`, `get_admin`, `get_pending_admin`, `get_token`, `get_protocol_fee`, `get_protocol_constants`, `get_pending_upgrade`, `version`, `schema_version`, `code_schema_version`, `service_count`, `lease_count`, `get_service`, `services_for_provider`, `get_lease`, `get_lease_bundle`, `quote_lease`, `preview_settlement`, `preview_early_cancel`, `lease_status`, `service_stats`, `remaining_calls`, `locked_balance`, `get_settlement`, `is_paused`, `get_services`, `get_leases` | None; the bundle never extends TTLs. Legacy settlement reads may refresh settlement and fee TTLs. | None |
 
 All unblocked entry points still enforce their ordinary authorization,
 preconditions, schema checks, and errors. In particular, the admin can still
@@ -868,10 +869,12 @@ service's leases.
 - **State:** sets or clears `ServiceAttestor(service_id)`.
 - **Events:** `service_attestor_set { schema_version, service_id, provider,
   attestor }`.
-- **Errors:** `ServiceNotFound`, `Unauthorized`, `SchemaMigrationRequired`,
-  `SchemaVersionUnsupported`.
+- **Errors:** `ServiceNotFound`, `Unauthorized`, `InvalidAttestorKey`,
+  `SchemaMigrationRequired`, `SchemaVersionUnsupported`.
 - **Notes:** when `Some(key)` is set, `settle_lease` returns
-  `AttestationRequired` and settlements must use `settle_lease_attested`. Passing
+  `AttestationRequired` and settlements must use `settle_lease_attested`. An
+  all-zero 32-byte key fails with `InvalidAttestorKey` because it cannot verify
+  any Ed25519 signature. Passing
   `None` disables the requirement for every unsettled lease on the service.
 
 ### `set_service_attestors`
@@ -1572,6 +1575,7 @@ and fee TTLs. Use `get_lease_bundle` when a combined read must never charge rent
 | `get_pending_admin` | `(env) -> Option<PendingAdminTransfer>` | pending hand-over, including an expired one, else `None` |
 | `get_token` | `(env) -> Result<Address, Error>` | escrow token, else `TokenNotSet` |
 | `get_protocol_fee` | `(env) -> (u32, Option<Address>)` | configured fee in basis points and its recipient; absent configuration reads `(0, None)` |
+| `get_protocol_constants` | `(env) -> ProtocolConstants` | all public timing, bound and fee constants compiled into the running Wasm |
 | `get_pending_upgrade` | `(env) -> Option<PendingUpgrade>` | queued hash and execution ledger, if any |
 | `version` | `(env) -> String` | version embedded by `contractmeta!` |
 | `schema_version` | `(env) -> Result<u32, Error>` | storage schema of the stored data (`0` = pre-versioning), else `NotInitialized` |
@@ -1619,6 +1623,7 @@ Start both views at zero with a limit from 1 to 100. Stop only at `done`.
 | `get_pending_admin` | `PendingAdmin` (instance) | no |
 | `get_token` | `Token` (instance) | no |
 | `get_protocol_fee` | `ProtocolFeeBps`, `FeeRecipient` (instance) | no |
+| `get_protocol_constants` | none (compiled constants) | no |
 | `get_pending_upgrade` | `PendingUpgrade` (instance) | no |
 | `version` | contract metadata only | no |
 | `schema_version` | `SchemaVersion` (instance) | no |
@@ -1681,6 +1686,11 @@ rejects a settled lease with `LeaseAlreadySettled` (7).
 > `next == 0` and `done == true`, not an error. This is a pure read: it extends no
 > TTL at all, neither the listed `Service` records nor the provider's own index
 > entry — see [protocol.md](protocol.md#the-provider-index).
+
+`get_protocol_constants` returns the public timing, bound and fee constants
+compiled into the running Wasm as a `ProtocolConstants` struct, so integrators
+read the live values instead of hardcoding numbers from documentation. It
+reads no storage and extends no TTL.
 
 `get_lease_bundle` reads one lease and returns a `LeaseBundle` struct:
 `lease`, `status`, `remaining_calls`, `locked_balance`, and `settlement`.
@@ -1829,6 +1839,25 @@ pub struct EarlyCancelPreview {
     pub verified_calls: u32,
     pub payout: i128,          // served calls, to the provider
     pub refund: i128,          // unused calls, to the consumer
+}
+
+/// Returned by `get_protocol_constants`; every public timing, bound and fee
+/// constant compiled into the running Wasm.
+pub struct ProtocolConstants {
+    pub settle_grace_period_secs: u64,
+    pub challenge_window_secs: u64,
+    pub upgrade_delay_secs: u64,
+    pub admin_transfer_window_secs: u64,
+    pub max_lease_duration_secs: u64,
+    pub max_lease_deposit: i128,
+    pub max_rate_per_call: i128,
+    pub max_protocol_fee_bps: u32,
+    pub basis_points_denominator: u32,
+    pub max_page_size: u32,
+    pub max_revoke_batch: u32,
+    pub max_bump_batch: u32,
+    pub max_finalize_batch: u32,
+    pub max_attestor_set_size: u32,
 }
 
 /// Returned by `services_for_provider`.
@@ -2177,6 +2206,7 @@ table together.
 | 55 | `DuplicateLeaseId` | A refund batch contains a repeated id. |
 | 56 | `DuplicateServiceId` | A service batch contains a repeated id. |
 | 57 | `ServiceLimitExceeded` | Requested calls or duration exceeds the service's configured lease limits. |
+| 58 | `InvalidAttestorKey` | The single-key attestor public key is all zeroes, which cannot verify any Ed25519 signature and would block every attested settlement. |
 <!-- END ABI_ERRORS -->
 
 ## Invoking with the Stellar CLI
