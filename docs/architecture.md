@@ -296,6 +296,7 @@ explicit bump entry points are the only way to keep such state alive.
 | `get_pending_admin` | `PendingAdmin` (instance) | no |
 | `get_token` | `Token` (instance) | no |
 | `get_protocol_fee` | `ProtocolFeeBps`, `FeeRecipient` (instance) | no |
+| `get_protocol_constants` | none (compiled constants) | no |
 | `get_pending_upgrade` | `PendingUpgrade` (instance) | no |
 | `version` | contract metadata only | no |
 | `schema_version` | `SchemaVersion` (instance) | no |
