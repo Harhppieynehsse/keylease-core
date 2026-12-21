@@ -67,7 +67,7 @@ A provider should implement these steps, in order, and fail closed at every one:
    lease running).
 
 Step 5's local counter is an optimisation, not the source of truth. On-chain
-`allocated_calls × rate_per_call` bounds what the provider can ever be paid, so a
+`allocated_calls x rate_per_call` bounds what the provider can ever be paid, so a
 tampered counter can only make the provider charge **less**. It can never
 over-charge the consumer.
 

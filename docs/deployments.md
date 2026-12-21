@@ -99,7 +99,7 @@ own copy of anything it needs later.
 
 - **Persist locally:** active leases, settled ids, settlements awaiting
   finalisation, service definitions and the latest processed ledger. See
-  [Integration — Archival and retention expectations](integration.md#archival-and-retention-expectations).
+  [Integration - Archival and retention expectations](integration.md#archival-and-retention-expectations).
 - **What can disappear:** lease entries after their term plus the grace window,
   settlements and service stats after about 30 days, and every event older than
   the RPC window.
