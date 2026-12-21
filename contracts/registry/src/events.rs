@@ -54,7 +54,7 @@ use crate::types::AttestorSet;
 ///
 /// One name for tests, indexers and the contract metadata to agree on, so a
 /// future revision changes one line.
-pub const EVENT_SCHEMA_VERSION: u32 = 1;
+pub const EVENT_SCHEMA_VERSION: u32 = 2;
 
 /// Emitted once, when the registry is initialized.
 #[contractevent]
@@ -221,6 +221,9 @@ pub struct LeaseCreated {
     /// ledger. Later changes to the service rate do not affect this value or
     /// the lease's settlement math.
     pub rate_per_call: i128,
+    /// Consumer-chosen reference hash stored on the lease; all zeroes when
+    /// no reference was supplied. Added in event schema version 2.
+    pub reference_hash: BytesN<32>,
 }
 
 /// Emitted when a provider proposes a settlement and the consumer challenge

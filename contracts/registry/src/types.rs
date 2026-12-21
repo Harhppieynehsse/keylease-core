@@ -64,6 +64,11 @@ pub struct Lease {
     /// `0` only ever appears on entries written before this field existed; see
     /// `crate::storage::get_lease` for how those are read.
     pub created_at: u64,
+    /// Optional consumer-chosen 32-byte reference hash for reconciliation
+    /// (for example a digest of an invoice or order id). All zeroes means
+    /// no reference was supplied, including on leases stored before this
+    /// field existed; see `crate::storage::get_lease`.
+    pub reference_hash: BytesN<32>,
 }
 
 /// Lifetime settlement totals for one service, keyed by `service_id`.

@@ -1091,6 +1091,98 @@ fn test_lease_written_before_created_at_still_reads_and_settles() {
 }
 
 #[test]
+fn test_reference_hash_round_trips_and_is_emitted() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(&env);
+    let reference = BytesN::from_array(&env, &[7u8; 32]);
+
+    let lease_id = ctx.registry.create_lease_with_reference(
+        &ctx.consumer,
+        &service_id,
+        &10,
+        &3_600,
+        &reference,
+    );
+
+    assert_single_event(
+        &env,
+        &ctx.registry_id(),
+        &LeaseCreated {
+            schema_version: EVENT_SCHEMA_VERSION,
+            lease_id,
+            service_id,
+            consumer: ctx.consumer.clone(),
+            allocated_calls: 10,
+            expires_at: 4_600,
+            locked_deposit: RATE * 10,
+            rate_per_call: RATE,
+            reference_hash: reference.clone(),
+        },
+    );
+    assert_eq!(ctx.registry.get_lease(&lease_id).reference_hash, reference);
+
+    // The plain entry point reports the all-zero absent value.
+    let plain_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+    assert_eq!(
+        ctx.registry.get_lease(&plain_id).reference_hash,
+        BytesN::from_array(&env, &[0u8; 32])
+    );
+}
+
+#[test]
+fn test_delegate_can_create_lease_for_with_reference() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(&env);
+    let delegate = Address::generate(&env);
+    let reference = BytesN::from_array(&env, &[9u8; 32]);
+
+    let lease_id = ctx.registry.create_lease_for_with_reference(
+        &delegate,
+        &ctx.consumer,
+        &service_id,
+        &10,
+        &3_600,
+        &reference,
+    );
+
+    let lease = ctx.registry.get_lease(&lease_id);
+    assert_eq!(lease.consumer, ctx.consumer);
+    assert_eq!(lease.reference_hash, reference);
+    assert_eq!(ctx.token.balance(&delegate), 0);
+}
+
+#[test]
+fn test_lease_written_before_reference_hash_reads_zero_reference() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(&env);
+    let lease_id = ctx
+        .registry
+        .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+
+    // Rewrite in both pre-reference shapes: with and without `created_at`.
+    let stored = ctx.registry.get_lease(&lease_id);
+    let registry_id = ctx.registry_id();
+    env.as_contract(&registry_id, || {
+        crate::storage::save_pre_reference_lease_for_test(&env, &stored);
+    });
+    let legacy = ctx.registry.get_lease(&lease_id);
+    assert_eq!(legacy.created_at, 1_000);
+    assert_eq!(legacy.reference_hash, BytesN::from_array(&env, &[0u8; 32]));
+
+    env.as_contract(&registry_id, || {
+        crate::storage::save_legacy_lease_for_test(&env, &stored);
+    });
+    let oldest = ctx.registry.get_lease(&lease_id);
+    assert_eq!(oldest.created_at, 0);
+    assert_eq!(oldest.reference_hash, BytesN::from_array(&env, &[0u8; 32]));
+}
+
+#[test]
 fn test_fee_on_transfer_deposit_is_rejected_atomically() {
     let env = Env::default();
     let (ctx, service_id) = setup_hostile(&env);
@@ -2932,6 +3024,7 @@ fn test_delegate_can_create_lease_for_consumer() {
         expires_at: 4_600,
         locked_deposit: RATE * 10,
         rate_per_call: RATE,
+        reference_hash: BytesN::from_array(&env, &[0u8; 32]),
     };
     let delegated = LeaseDelegated {
         lease_id,
@@ -3314,6 +3407,7 @@ fn test_lease_status_of_separates_revocation_from_settlement() {
         expires_at: 4_600,
         locked_deposit: RATE * 10,
         settled,
+        reference_hash: BytesN::from_array(&env, &[0u8; 32]),
     };
 
     assert_eq!(
@@ -3903,6 +3997,7 @@ fn test_lease_lifecycle_emits_events() {
             expires_at: 4_600,
             locked_deposit: RATE * 10,
             rate_per_call: RATE,
+            reference_hash: BytesN::from_array(&env, &[0u8; 32]),
         },
     );
 
@@ -4043,6 +4138,7 @@ fn test_create_then_settle_events_are_ordered() {
             expires_at: 4_600,
             locked_deposit: RATE * 10,
             rate_per_call: RATE,
+            reference_hash: BytesN::from_array(&env, &[0u8; 32]),
         },
         &LeaseSettlementProposed {
             schema_version: EVENT_SCHEMA_VERSION,
@@ -4078,6 +4174,7 @@ fn test_create_then_revoke_events_are_ordered() {
             expires_at: 1_100,
             locked_deposit: RATE * 10,
             rate_per_call: RATE,
+            reference_hash: BytesN::from_array(&env, &[0u8; 32]),
         },
     );
 
@@ -4706,7 +4803,7 @@ fn assert_events_are_versioned(env: &Env, registry: &Address) {
     for event in all.filter_by_contract(registry).events() {
         assert_eq!(
             wire_schema_version(env, event),
-            Some(1),
+            Some(2),
             "registry event without the published payload version: {:?}",
             event.body
         );
@@ -4811,7 +4908,7 @@ fn test_schema_version_is_payload_only_topics_stay_put() {
 
 /// Indexers filter by `lease_created` plus `lease_id`, so the topic order and
 /// every payload key are part of the public interface. Pin both against the
-/// wire XDR: exactly two topics, and exactly the six lease fields plus
+/// wire XDR: exactly two topics, and exactly the seven lease fields plus
 /// `schema_version` in the payload.
 #[test]
 fn test_lease_created_event_topics_and_payload_are_exact() {
@@ -4851,10 +4948,10 @@ fn test_lease_created_event_topics_and_payload_are_exact() {
     let data = Val::try_from_val(&env, &body.data).unwrap();
     let payload = Map::<Symbol, Val>::try_from_val(&env, &data).unwrap();
 
-    // Six lease fields plus the schema version, and nothing else: an indexer
-    // decoding by key must see exactly this map. Reading all seven documented
-    // keys out of a seven-key map also proves no extra field is present.
-    assert_eq!(payload.len(), 7);
+    // Seven lease fields plus the schema version, and nothing else: an indexer
+    // decoding by key must see exactly this map. Reading all eight documented
+    // keys out of an eight-key map also proves no extra field is present.
+    assert_eq!(payload.len(), 8);
     let field = |name: &str| payload.get(Symbol::new(&env, name)).unwrap();
     assert_eq!(
         u32::try_from_val(&env, &field("schema_version")).unwrap(),
@@ -4884,6 +4981,11 @@ fn test_lease_created_event_topics_and_payload_are_exact() {
         i128::try_from_val(&env, &field("rate_per_call")).unwrap(),
         service_rate,
         "payload carries the service rate snapshot"
+    );
+    assert_eq!(
+        BytesN::<32>::try_from_val(&env, &field("reference_hash")).unwrap(),
+        BytesN::from_array(&env, &[0u8; 32]),
+        "plain create_lease reports the absent reference"
     );
 
     // The values the map carries are the created lease's terms, not defaults.
@@ -5577,6 +5679,7 @@ fn lease_expiring_at(env: &Env, expires_at: u64) -> Lease {
         expires_at,
         locked_deposit: RATE,
         settled: false,
+        reference_hash: BytesN::from_array(env, &[0u8; 32]),
     }
 }
 
@@ -5673,6 +5776,143 @@ fn lease_with_proposed_settlement(env: &Env, ctx: &Ctx) -> u64 {
     env.ledger().set_timestamp(4_601);
     ctx.registry.settle_lease(&ctx.provider, &lease_id, &6);
     lease_id
+}
+
+/// Create `count` leases on one service and propose a settlement for each,
+/// leaving ledger time at the proposal moment. Returns the lease ids.
+fn proposed_settlements(env: &Env, ctx: &Ctx, service_id: u64, count: u32) -> Vec<u64> {
+    let mut ids = Vec::new(env);
+    for _ in 0..count {
+        let lease_id = ctx
+            .registry
+            .create_lease(&ctx.consumer, &service_id, &10, &3_600);
+        ids.push_back(lease_id);
+    }
+    env.ledger().set_timestamp(4_601);
+    for lease_id in ids.iter() {
+        ctx.registry.settle_lease(&ctx.provider, &lease_id, &6);
+    }
+    ids
+}
+
+#[test]
+fn test_finalize_settlements_batch_pays_every_lease_and_emits_each_event() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(&env);
+    let ids = proposed_settlements(&env, &ctx, service_id, 3);
+
+    env.ledger().set_timestamp(4_601 + WINDOW);
+    ctx.registry.finalize_settlements(&ids);
+    // Snapshot before any read call overwrites the last-invocation buffer.
+    let emitted = env.events().all().filter_by_contract(&ctx.registry_id());
+
+    // One lease_settled event per lease, in batch order.
+    let mut expected = Vec::new(&env);
+    for lease_id in ids.iter() {
+        let event = LeaseSettled {
+            schema_version: EVENT_SCHEMA_VERSION,
+            lease_id,
+            provider: ctx.provider.clone(),
+            verified_calls: 6,
+            payout: RATE * 6,
+            protocol_fee: 0,
+            refund: RATE * 4,
+        };
+        expected.push_back((ctx.registry_id(), event.topics(&env), event.data(&env)));
+        assert_eq!(
+            ctx.registry.get_settlement(&lease_id).state,
+            SettlementState::Finalized
+        );
+        assert_eq!(ctx.registry.locked_balance(&lease_id), 0);
+    }
+    assert_eq!(emitted, expected);
+
+    // Conservation: every escrowed stroop left the registry exactly once.
+    assert_eq!(ctx.token.balance(&ctx.provider), RATE * 18);
+    assert_eq!(ctx.token.balance(&ctx.consumer), FUNDING - RATE * 18);
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
+    let stats = ctx.registry.service_stats(&service_id);
+    assert_eq!(stats.settled_leases, 3);
+    assert_eq!(stats.settled_calls, 18);
+    assert_eq!(stats.total_payout, RATE * 18);
+
+    // Re-running the batch cannot pay twice.
+    assert_eq!(
+        ctx.registry.try_finalize_settlements(&ids),
+        Err(Ok(Error::SettlementFinalized))
+    );
+    assert_eq!(ctx.token.balance(&ctx.provider), RATE * 18);
+}
+
+#[test]
+fn test_finalize_settlements_validates_every_id_before_moving_funds() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(&env);
+    let ids = proposed_settlements(&env, &ctx, service_id, 2);
+    let (a, b) = (ids.get(0).unwrap(), ids.get(1).unwrap());
+    // Challenge b so it is invalid even after its window would have closed.
+    ctx.registry
+        .challenge_settlement(&ctx.consumer, &b, &endpoint_hash(&env));
+
+    // Still inside the window: a alone is not finalizable yet.
+    assert_eq!(
+        ctx.registry
+            .try_finalize_settlements(&Vec::from_array(&env, [a])),
+        Err(Ok(Error::ChallengeWindowStillOpen))
+    );
+
+    env.ledger().set_timestamp(4_601 + WINDOW);
+    for (batch, error) in [
+        (Vec::new(&env), Error::InvalidBatchSize),
+        (
+            Vec::from_array(&env, [a; crate::MAX_FINALIZE_BATCH as usize + 1]),
+            Error::InvalidBatchSize,
+        ),
+        (Vec::from_array(&env, [a, a]), Error::DuplicateLeaseId),
+        (Vec::from_array(&env, [a, b]), Error::SettlementChallenged),
+        (Vec::from_array(&env, [a, 999]), Error::SettlementNotFound),
+    ] {
+        assert_eq!(
+            ctx.registry.try_finalize_settlements(&batch),
+            Err(Ok(error))
+        );
+        // All-or-nothing: the valid prefix was not paid.
+        assert_eq!(
+            ctx.registry.get_settlement(&a).state,
+            SettlementState::Pending
+        );
+        assert_eq!(ctx.token.balance(&ctx.registry_id()), RATE * 20);
+        assert_eq!(ctx.token.balance(&ctx.provider), 0);
+    }
+
+    // The valid lease still finalizes on its own afterwards.
+    ctx.registry
+        .finalize_settlements(&Vec::from_array(&env, [a]));
+    assert_eq!(ctx.token.balance(&ctx.provider), RATE * 6);
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), RATE * 10);
+}
+
+#[test]
+fn test_finalize_settlements_accepts_maximum_batch() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (ctx, service_id) = setup_with_service(&env);
+    let ids = proposed_settlements(&env, &ctx, service_id, crate::MAX_FINALIZE_BATCH);
+
+    env.ledger().set_timestamp(4_601 + WINDOW);
+    ctx.registry.finalize_settlements(&ids);
+
+    assert_eq!(
+        env.events().all().events().len() as u32,
+        crate::MAX_FINALIZE_BATCH
+    );
+    assert_eq!(ctx.token.balance(&ctx.registry_id()), 0);
+    assert_eq!(
+        ctx.token.balance(&ctx.provider),
+        RATE * 6 * i128::from(crate::MAX_FINALIZE_BATCH)
+    );
 }
 
 #[test]

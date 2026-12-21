@@ -527,8 +527,8 @@ Branch on the payload key, not on the contract's `version`:
 | Payload says | What to do |
 | --- | --- |
 | no `schema_version` key | Revision 0: an event from before versioning was introduced. Its fields are today's fields minus `schema_version`, so decode it with the current parser and ignore the missing key. |
-| `0 < schema_version <= 1` | Decode the keys you know and ignore any extra key. A payload newer than your build within the same major revision stays readable by design. |
-| `schema_version > 1` | Your decoder is behind the deployment. Store the event verbatim, surface it as unhandled, and alert — do not guess at the shape of an escrow record. |
+| `0 < schema_version <= 2` | Decode the keys you know and ignore any extra key. A payload newer than your build within the same major revision stays readable by design. |
+| `schema_version > 2` | Your decoder is behind the deployment. Store the event verbatim, surface it as unhandled, and alert — do not guess at the shape of an escrow record. |
 
 ```python
 version = payload.get("schema_version", 0)   # absent means pre-versioning
@@ -864,12 +864,12 @@ ledger time. Do not reuse signatures across leases or change a signed field.
 ### Expected events
 
 A completed local run emits four contract events in order (each with
-`schema_version: 1` in its payload map):
+`schema_version: 2` in its payload map):
 
 | Order | Event | Topics | Key payload fields |
 | --- | --- | --- | --- |
 | 1 | `service_attestor_set` | `service_id` | `provider`, `attestor` (32-byte public key) |
-| 2 | `lease_created` | `lease_id` | `service_id`, `consumer`, `allocated_calls`, `expires_at`, `locked_deposit`, `rate_per_call` |
+| 2 | `lease_created` | `lease_id` | `service_id`, `consumer`, `allocated_calls`, `expires_at`, `locked_deposit`, `rate_per_call`, `reference_hash` |
 | 3 | `lease_settlement_proposed` | `lease_id` | `provider`, `verified_calls`, `payout`, `refund`, `challengeable_until` |
 | 4 | `lease_settled` | `lease_id` | `provider`, `verified_calls`, `payout`, `protocol_fee`, `refund` |
 

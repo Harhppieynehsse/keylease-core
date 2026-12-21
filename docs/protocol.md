@@ -55,6 +55,7 @@ pub struct Lease {
     pub expires_at: u64,       // created_at + duration_secs
     pub locked_deposit: i128,  // rate_per_call * allocated_calls
     pub settled: bool,
+    pub reference_hash: BytesN<32>, // consumer tag; all-zero = none
 }
 ```
 

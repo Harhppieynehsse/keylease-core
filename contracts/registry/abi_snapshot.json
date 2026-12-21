@@ -547,6 +547,101 @@
   },
   {
     "function_v0": {
+      "doc": "Lock a deposit and mint a lease carrying a consumer-chosen reference\\nhash for reconciliation (for example a digest of an invoice or order\\nid), so the lease can be bound to an off-chain record without a\\nseparate mapping. Identical to [`KeyLeaseRegistry::create_lease`]\\nexcept `reference_hash` is stored on the lease, returned by\\n`get_lease`, and emitted in `lease_created`. An all-zero hash means\\nno reference, exactly as a plain `create_lease` lease reports.\\nRequires `consumer` auth. Returns the new `lease_id`.",
+      "name": "create_lease_with_reference",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "consumer",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "service_id",
+          "type_": "u64"
+        },
+        {
+          "doc": "",
+          "name": "requested_calls",
+          "type_": "u32"
+        },
+        {
+          "doc": "",
+          "name": "duration_secs",
+          "type_": "u64"
+        },
+        {
+          "doc": "",
+          "name": "reference_hash",
+          "type_": {
+            "bytes_n": {
+              "n": 32
+            }
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "u64",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Mint a lease for `consumer` carrying a reference hash, submitted and\\nco-signed by `delegate`. Identical to\\n[`KeyLeaseRegistry::create_lease_for`] plus the `reference_hash`\\nsemantics of [`KeyLeaseRegistry::create_lease_with_reference`]: the\\nconsumer's balance is debited, the consumer owns the refund path, and\\nthe hash is stored on the lease and emitted in `lease_created`.\\nBoth `delegate` and `consumer` must authorize. Returns the new\\n`lease_id`.",
+      "name": "create_lease_for_with_reference",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "delegate",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "consumer",
+          "type_": "address"
+        },
+        {
+          "doc": "",
+          "name": "service_id",
+          "type_": "u64"
+        },
+        {
+          "doc": "",
+          "name": "requested_calls",
+          "type_": "u32"
+        },
+        {
+          "doc": "",
+          "name": "duration_secs",
+          "type_": "u64"
+        },
+        {
+          "doc": "",
+          "name": "reference_hash",
+          "type_": {
+            "bytes_n": {
+              "n": 32
+            }
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "u64",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
       "doc": "Request an early cancellation of an active lease. Requires consumer auth.\\n\\nThe consumer is asking the provider to release the unused balance now\\ninstead of waiting for expiry and the full grace window. The request\\nalone moves no funds and changes no balances; the provider decides by\\ncalling [`KeyLeaseRegistry::approve_early_cancel`] or [`KeyLeaseRegistry::reject_early_cancel`].\\n\\nOnly an unsettled, unexpired lease can be cancelled early, and a lease\\ncan have at most one pending request. The consumer may withdraw the\\nrequest with [`KeyLeaseRegistry::withdraw_early_cancel`].",
       "name": "request_early_cancel",
       "inputs": [
@@ -805,6 +900,31 @@
           "doc": "",
           "name": "lease_id",
           "type_": "u64"
+        }
+      ],
+      "outputs": [
+        {
+          "result": {
+            "ok_type": "void",
+            "error_type": "error"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "function_v0": {
+      "doc": "Release 1 to [`MAX_FINALIZE_BATCH`] proposed settlements atomically.\\n\\nPermissionless, like [`KeyLeaseRegistry::finalize_settlement`]: a\\nkeeper releasing settled escrow submits one transaction for the batch\\ninstead of one per settlement. Every lease is validated first \\xe2\\x80\\x94\\nsettlement exists, still pending, unchallenged, and its challenge\\nwindow closed \\xe2\\x80\\x94 before any token transfer, so the batch is\\nall-or-nothing: one invalid id rejects the whole call and no funds\\nmove. Duplicate ids are rejected with [`Error::DuplicateLeaseId`];\\nan empty or oversized batch with [`Error::InvalidBatchSize`]. Each\\nfinalized lease emits its own `lease_settled` event, in batch order.",
+      "name": "finalize_settlements",
+      "inputs": [
+        {
+          "doc": "",
+          "name": "lease_ids",
+          "type_": {
+            "vec": {
+              "element_type": "u64"
+            }
+          }
         }
       ],
       "outputs": [
@@ -2362,6 +2482,16 @@
           "doc": "Service rate per metered call, in the escrow token's smallest unit.\\n\\nThis is a snapshot taken when the lease is created, so an indexer can\\ninterpret `locked_deposit` without reading the service at the event's\\nledger. Later changes to the service rate do not affect this value or\\nthe lease's settlement math.",
           "name": "rate_per_call",
           "type_": "i128",
+          "location": "data"
+        },
+        {
+          "doc": "Consumer-chosen reference hash stored on the lease; all zeroes when\\nno reference was supplied. Added in event schema version 2.",
+          "name": "reference_hash",
+          "type_": {
+            "bytes_n": {
+              "n": 32
+            }
+          },
           "location": "data"
         }
       ],

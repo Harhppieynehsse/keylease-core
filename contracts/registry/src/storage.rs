@@ -707,6 +707,25 @@ fn indexed_service(env: &Env, provider: &Address, service_id: u64) -> bool {
 /// Number of fields in the pre-`created_at` lease encoding.
 const LEGACY_LEASE_FIELDS: u32 = 8;
 
+/// Number of fields in the lease encoding before `reference_hash` existed
+/// (the pre-`created_at` fields plus `created_at`).
+const PRE_REFERENCE_LEASE_FIELDS: u32 = 9;
+
+/// The `Lease` shape stored before `reference_hash` existed. Used only to
+/// decode existing entries; never written except by tests.
+#[contracttype]
+struct PreReferenceLease {
+    lease_id: u64,
+    service_id: u64,
+    consumer: Address,
+    allocated_calls: u32,
+    used_calls: u32,
+    expires_at: u64,
+    locked_deposit: i128,
+    settled: bool,
+    created_at: u64,
+}
+
 /// The `Lease` shape stored by releases before `created_at` existed. Used only to
 /// decode existing entries; never written except by tests.
 #[contracttype]
@@ -788,8 +807,29 @@ pub fn get_lease(env: &Env, lease_id: u64) -> Result<Lease, Error> {
     // field-name key set and the host escalates a size mismatch instead of
     // returning a recoverable error.
     let map = Map::<Symbol, Val>::try_from_val(env, &val).map_err(|_| Error::LeaseNotFound)?;
-    if map.contains_key(Symbol::new(env, "created_at")) {
+    if map.contains_key(Symbol::new(env, "reference_hash")) {
         return Lease::try_from_val(env, &val).map_err(|_| Error::LeaseNotFound);
+    }
+    if map.contains_key(Symbol::new(env, "created_at")) {
+        if map.len() != PRE_REFERENCE_LEASE_FIELDS {
+            return Err(Error::LeaseNotFound);
+        }
+        // A lease written before `reference_hash` existed: no reference was
+        // supplied, so report the all-zero absent value.
+        let legacy =
+            PreReferenceLease::try_from_val(env, &val).map_err(|_| Error::LeaseNotFound)?;
+        return Ok(Lease {
+            lease_id: legacy.lease_id,
+            service_id: legacy.service_id,
+            consumer: legacy.consumer,
+            allocated_calls: legacy.allocated_calls,
+            used_calls: legacy.used_calls,
+            created_at: legacy.created_at,
+            expires_at: legacy.expires_at,
+            locked_deposit: legacy.locked_deposit,
+            settled: legacy.settled,
+            reference_hash: BytesN::from_array(env, &[0u8; 32]),
+        });
     }
     if map.len() != LEGACY_LEASE_FIELDS {
         // Neither a current nor a pre-`created_at` lease entry.
@@ -810,6 +850,7 @@ pub fn get_lease(env: &Env, lease_id: u64) -> Result<Lease, Error> {
         expires_at: legacy.expires_at,
         locked_deposit: legacy.locked_deposit,
         settled: legacy.settled,
+        reference_hash: BytesN::from_array(env, &[0u8; 32]),
     })
 }
 
@@ -826,6 +867,26 @@ pub(crate) fn save_legacy_lease_for_test(env: &Env, lease: &Lease) {
         expires_at: lease.expires_at,
         locked_deposit: lease.locked_deposit,
         settled: lease.settled,
+    };
+    env.storage()
+        .persistent()
+        .set(&DataKey::Lease(lease.lease_id), &legacy);
+}
+
+/// Test-only: rewrite a lease entry in the pre-`reference_hash` shape so the
+/// legacy decode path in [`get_lease`] can be exercised.
+#[cfg(test)]
+pub(crate) fn save_pre_reference_lease_for_test(env: &Env, lease: &Lease) {
+    let legacy = PreReferenceLease {
+        lease_id: lease.lease_id,
+        service_id: lease.service_id,
+        consumer: lease.consumer.clone(),
+        allocated_calls: lease.allocated_calls,
+        used_calls: lease.used_calls,
+        expires_at: lease.expires_at,
+        locked_deposit: lease.locked_deposit,
+        settled: lease.settled,
+        created_at: lease.created_at,
     };
     env.storage()
         .persistent()

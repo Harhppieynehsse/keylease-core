@@ -132,7 +132,7 @@ soroban_sdk::contractmeta!(key = "name", val = "KeyLeaseRegistry");
 soroban_sdk::contractmeta!(key = "version", val = env!("CARGO_PKG_VERSION"));
 // The event payload schema is versioned independently of the release: `version`
 // moves on every deploy, this only when an event gains or loses a field.
-soroban_sdk::contractmeta!(key = "eventSchemaVersion", val = "1");
+soroban_sdk::contractmeta!(key = "eventSchemaVersion", val = "2");
 // The storage schema this Wasm reads and writes (`storage::SCHEMA_VERSION`),
 // readable before the Wasm is installed, so a reviewer can tell from the
 // uploaded artifact whether an upgrade will need `migrate`.
@@ -236,6 +236,12 @@ pub const MAX_REVOKE_BATCH: u32 = 12;
 
 /// Cap the ledger footprint of one permissionless service TTL bump batch.
 pub const MAX_BUMP_BATCH: u32 = 20;
+
+/// Cap the ledger footprint of one atomic batch settlement finalization.
+/// Each lease can cost up to three token transfers (payout, protocol fee,
+/// refund) plus its settlement and service-stats writes, so the bound is
+/// tighter than the TTL-bump batch.
+pub const MAX_FINALIZE_BATCH: u32 = 5;
 
 /// Maximum number of Ed25519 public keys permitted in a threshold
 /// [`AttestorSet`], bounding on-chain validation and signature verification.
@@ -1022,7 +1028,43 @@ impl KeyLeaseRegistry {
         consumer.require_auth();
         storage::check_schema(&env)?;
 
-        mint_lease(&env, &consumer, service_id, requested_calls, duration_secs)
+        mint_lease(
+            &env,
+            &consumer,
+            service_id,
+            requested_calls,
+            duration_secs,
+            BytesN::from_array(&env, &[0u8; 32]),
+        )
+    }
+
+    /// Lock a deposit and mint a lease carrying a consumer-chosen reference
+    /// hash for reconciliation (for example a digest of an invoice or order
+    /// id), so the lease can be bound to an off-chain record without a
+    /// separate mapping. Identical to [`KeyLeaseRegistry::create_lease`]
+    /// except `reference_hash` is stored on the lease, returned by
+    /// `get_lease`, and emitted in `lease_created`. An all-zero hash means
+    /// no reference, exactly as a plain `create_lease` lease reports.
+    /// Requires `consumer` auth. Returns the new `lease_id`.
+    pub fn create_lease_with_reference(
+        env: Env,
+        consumer: Address,
+        service_id: u64,
+        requested_calls: u32,
+        duration_secs: u64,
+        reference_hash: BytesN<32>,
+    ) -> Result<u64, Error> {
+        consumer.require_auth();
+        storage::check_schema(&env)?;
+
+        mint_lease(
+            &env,
+            &consumer,
+            service_id,
+            requested_calls,
+            duration_secs,
+            reference_hash,
+        )
     }
 
     /// Mint a lease for `consumer`, submitted and co-signed by `delegate`.
@@ -1063,7 +1105,55 @@ impl KeyLeaseRegistry {
         consumer.require_auth();
         storage::check_schema(&env)?;
 
-        let lease_id = mint_lease(&env, &consumer, service_id, requested_calls, duration_secs)?;
+        let lease_id = mint_lease(
+            &env,
+            &consumer,
+            service_id,
+            requested_calls,
+            duration_secs,
+            BytesN::from_array(&env, &[0u8; 32]),
+        )?;
+
+        LeaseDelegated {
+            lease_id,
+            schema_version: EVENT_SCHEMA_VERSION,
+            delegate,
+            consumer,
+        }
+        .publish(&env);
+
+        Ok(lease_id)
+    }
+
+    /// Mint a lease for `consumer` carrying a reference hash, submitted and
+    /// co-signed by `delegate`. Identical to
+    /// [`KeyLeaseRegistry::create_lease_for`] plus the `reference_hash`
+    /// semantics of [`KeyLeaseRegistry::create_lease_with_reference`]: the
+    /// consumer's balance is debited, the consumer owns the refund path, and
+    /// the hash is stored on the lease and emitted in `lease_created`.
+    /// Both `delegate` and `consumer` must authorize. Returns the new
+    /// `lease_id`.
+    pub fn create_lease_for_with_reference(
+        env: Env,
+        delegate: Address,
+        consumer: Address,
+        service_id: u64,
+        requested_calls: u32,
+        duration_secs: u64,
+        reference_hash: BytesN<32>,
+    ) -> Result<u64, Error> {
+        delegate.require_auth();
+        consumer.require_auth();
+        storage::check_schema(&env)?;
+
+        let lease_id = mint_lease(
+            &env,
+            &consumer,
+            service_id,
+            requested_calls,
+            duration_secs,
+            reference_hash,
+        )?;
 
         LeaseDelegated {
             lease_id,
@@ -1493,20 +1583,45 @@ impl KeyLeaseRegistry {
     /// `now >= challengeable_until` and no challenge is active. Funds move to
     /// the provider and consumer exactly as proposed by the provider.
     pub fn finalize_settlement(env: Env, lease_id: u64) -> Result<(), Error> {
-        let mut settlement = storage::get_settlement(&env, lease_id)?;
-        match settlement.state {
-            SettlementState::Finalized => return Err(Error::SettlementFinalized),
-            SettlementState::Challenged => return Err(Error::SettlementChallenged),
-            SettlementState::Pending => {}
-        }
-
-        if env.ledger().timestamp() < settlement.challengeable_until {
-            return Err(Error::ChallengeWindowStillOpen);
-        }
-
-        let (payout, refund) = (settlement.payout, settlement.refund);
-        let fee = storage::get_settlement_fee(&env, lease_id);
+        let (mut settlement, payout, refund, fee) = finalizable_settlement(&env, lease_id)?;
         pay_settlement(&env, &mut settlement, payout, refund, fee.as_ref())
+    }
+
+    /// Release 1 to [`MAX_FINALIZE_BATCH`] proposed settlements atomically.
+    ///
+    /// Permissionless, like [`KeyLeaseRegistry::finalize_settlement`]: a
+    /// keeper releasing settled escrow submits one transaction for the batch
+    /// instead of one per settlement. Every lease is validated first —
+    /// settlement exists, still pending, unchallenged, and its challenge
+    /// window closed — before any token transfer, so the batch is
+    /// all-or-nothing: one invalid id rejects the whole call and no funds
+    /// move. Duplicate ids are rejected with [`Error::DuplicateLeaseId`];
+    /// an empty or oversized batch with [`Error::InvalidBatchSize`]. Each
+    /// finalized lease emits its own `lease_settled` event, in batch order.
+    pub fn finalize_settlements(env: Env, lease_ids: soroban_sdk::Vec<u64>) -> Result<(), Error> {
+        if lease_ids.is_empty() || lease_ids.len() > MAX_FINALIZE_BATCH {
+            return Err(Error::InvalidBatchSize);
+        }
+
+        // Validate the entire batch before the first ledger write or token
+        // call, so a keeper never pays out a prefix of a bad batch.
+        let mut ready = soroban_sdk::Vec::new(&env);
+        let mut fees = soroban_sdk::Vec::new(&env);
+        for (index, lease_id) in lease_ids.iter().enumerate() {
+            if lease_ids.first_index_of(lease_id) != Some(index as u32) {
+                return Err(Error::DuplicateLeaseId);
+            }
+            let (settlement, _, _, fee) = finalizable_settlement(&env, lease_id)?;
+            ready.push_back(settlement);
+            fees.push_back(fee);
+        }
+
+        for (index, mut settlement) in ready.iter().enumerate() {
+            let fee = fees.get(index as u32).unwrap_or(None);
+            let (payout, refund) = (settlement.payout, settlement.refund);
+            pay_settlement(&env, &mut settlement, payout, refund, fee.as_ref())?;
+        }
+        Ok(())
     }
 
     /// Dispute a proposed settlement with an evidence hash. Requires consumer
@@ -2126,6 +2241,31 @@ impl KeyLeaseRegistry {
     }
 }
 
+/// Load a settlement and prove it may be finalized now: it exists, is still
+/// pending, carries no active challenge, and its challenge window has
+/// closed. Returns the settlement with its payout, refund and locked
+/// protocol fee, moving no funds — the batch entry point validates every
+/// lease through here before paying any of them.
+fn finalizable_settlement(
+    env: &Env,
+    lease_id: u64,
+) -> Result<(Settlement, i128, i128, Option<SettlementFee>), Error> {
+    let settlement = storage::get_settlement(env, lease_id)?;
+    match settlement.state {
+        SettlementState::Finalized => return Err(Error::SettlementFinalized),
+        SettlementState::Challenged => return Err(Error::SettlementChallenged),
+        SettlementState::Pending => {}
+    }
+
+    if env.ledger().timestamp() < settlement.challengeable_until {
+        return Err(Error::ChallengeWindowStillOpen);
+    }
+
+    let (payout, refund) = (settlement.payout, settlement.refund);
+    let fee = storage::get_settlement_fee(env, lease_id);
+    Ok((settlement, payout, refund, fee))
+}
+
 /// Release the funds recorded in `settlement` and mark it finalized.
 ///
 /// checks-effects-interactions: the finalized state is persisted before any
@@ -2342,6 +2482,7 @@ fn mint_lease(
     service_id: u64,
     requested_calls: u32,
     duration_secs: u64,
+    reference_hash: BytesN<32>,
 ) -> Result<u64, Error> {
     // Both lease-creation entry points funnel through here, so a pause cannot
     // be bypassed by the delegated `create_lease_for` path.
@@ -2399,6 +2540,7 @@ fn mint_lease(
         locked_deposit: required_deposit,
         settled: false,
         created_at: now,
+        reference_hash: reference_hash.clone(),
     };
 
     // checks-effects-interactions: the lease exists before the token is
@@ -2425,6 +2567,7 @@ fn mint_lease(
         expires_at,
         locked_deposit: required_deposit,
         rate_per_call: service.rate_per_call,
+        reference_hash,
     }
     .publish(env);
 
